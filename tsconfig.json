@@ -1,0 +1,16 @@
+{
+    "extends": "./vendor/sdk/cli/tsconfig.json",
+    "compilerOptions": {
+        "baseUrl": ".",
+        "noEmit": true,
+        "incremental": false,
+        "paths": {
+            "proton-drive-sdk-account": ["./vendor/sdk/incubating/account/js/src/index.ts"],
+            "@protontech/drive-sdk": ["./vendor/sdk/client/js/src/index.ts"],
+            "@protontech/drive-sdk/*": ["./vendor/sdk/client/js/src/*"]
+        },
+        "types": ["@protontech/global-types", "bun"]
+    },
+    "include": ["helper/**/*.ts"],
+    "exclude": ["node_modules"]
+}
