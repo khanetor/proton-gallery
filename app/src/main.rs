@@ -18,17 +18,18 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
         v_flex, v_virtual_list,
     },
     prelude::FluentBuilder,
     *,
 };
-use helper::{Event, Helper, Photo};
+use helper::{Album, Event, Helper, Photo};
 use images::RecentImages;
 use serde_json::json;
 
-const SIDEBAR: Pixels = px(220.);
+const SIDEBAR: Pixels = px(250.);
 const TILE: Pixels = px(160.);
 const GAP: Pixels = px(4.);
 const MONTH_HEIGHT: Pixels = px(48.);
@@ -85,6 +86,11 @@ struct Gallery {
     columns: usize,
     only_undated: bool,
 
+    albums: Vec<Album>,
+    /// Photos of the albums opened so far.
+    album_photos: HashMap<SharedString, HashSet<SharedString>>,
+    open_album: Option<SharedString>,
+
     /// Always among the shown photos, so a date change never touches one that is out of sight.
     selected: HashSet<SharedString>,
     anchor: Option<usize>,
@@ -98,6 +104,7 @@ struct Gallery {
 
     search: Entity<InputState>,
     date: Entity<InputState>,
+    album_name: Entity<InputState>,
     scroll: VirtualListScrollHandle,
     focus: FocusHandle,
     _search_changed: Subscription,
@@ -107,6 +114,7 @@ impl Gallery {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search names"));
         let date = cx.new(|cx| InputState::new(window, cx).placeholder("2007-06-01 or 2007-06-01 14:30"));
+        let album_name = cx.new(|cx| InputState::new(window, cx).placeholder("New album name"));
         let search_changed = cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.arrange(cx);
@@ -147,6 +155,9 @@ impl Gallery {
             years: Vec::new(),
             columns: 1,
             only_undated: false,
+            albums: Vec::new(),
+            album_photos: HashMap::new(),
+            open_album: None,
             selected: HashSet::new(),
             anchor: None,
             viewing: None,
@@ -156,6 +167,7 @@ impl Gallery {
             images: cx.new(|_| RecentImages::default()),
             search,
             date,
+            album_name,
             scroll: VirtualListScrollHandle::new(),
             focus,
             _search_changed: search_changed,
@@ -185,6 +197,11 @@ impl Gallery {
                 self.photos = photos;
                 self.arrange(cx);
             }
+            Event::Albums { albums } => self.albums = albums,
+            Event::Album { uid, photos } => {
+                self.album_photos.insert(uid, photos);
+                self.arrange(cx);
+            }
             Event::Thumb { uid, path } => {
                 self.thumbs.insert(uid, path);
             }
@@ -203,10 +220,13 @@ impl Gallery {
     /// Applies the filters and lays out the rows again.
     fn arrange(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().to_lowercase();
+        let album = self.open_album.as_ref().map(|uid| self.album_photos.get(uid));
         self.shown = (0..self.photos.len())
             .filter(|&i| {
                 let photo = &self.photos[i];
-                (photo.undated || !self.only_undated) && photo.name.to_lowercase().contains(&query)
+                (photo.undated || !self.only_undated)
+                    && album.is_none_or(|photos| photos.is_some_and(|photos| photos.contains(&photo.uid)))
+                    && photo.name.to_lowercase().contains(&query)
             })
             .collect();
         self.rows = arrange(self.shown.iter().map(|&i| self.photos[i].day.as_ref()), self.columns);
@@ -311,6 +331,40 @@ impl Gallery {
         cx.notify();
     }
 
+    /// Shows one album, or all photos.
+    fn open_album(&mut self, album: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if let Some(uid) = &album {
+            self.send(json!({ "cmd": "album", "uid": uid }));
+        }
+        self.open_album = album;
+        self.viewing = None;
+        self.selected.clear();
+        self.error = None;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.arrange(cx);
+    }
+
+    /// Sends an album request about the selected photos.
+    fn change_album(&mut self, mut request: serde_json::Value, cx: &mut Context<Self>) {
+        request["uids"] = self.selected.iter().map(|uid| uid.as_ref()).collect();
+        self.error = None;
+        self.status = "Changing album...".into();
+        self.send(request);
+        cx.notify();
+    }
+
+    fn create_album(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.album_name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.error = Some("Type a name for the new album first.".into());
+            cx.notify();
+            return;
+        }
+        self.album_name.update(cx, |input, cx| input.set_value("", window, cx));
+        self.change_album(json!({ "cmd": "createAlbum", "name": name }), cx);
+    }
+
     /// Asks for thumbnails of the rows on screen.
     fn load_thumbs(&mut self, rows: Range<usize>) {
         let missing: Vec<_> = self.rows[rows]
@@ -351,6 +405,25 @@ impl Gallery {
                         this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         this.arrange(cx);
                     })),
+            )
+            .child(
+                Button::new("all")
+                    .small()
+                    .label(format!("All photos ({})", self.photos.len()))
+                    .selected(self.open_album.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_album(None, window, cx))),
+            )
+            .child(
+                v_flex().id("albums").flex_1().min_h_0().overflow_y_scroll().children(self.albums.iter().map(|album| {
+                    let uid = album.uid.clone();
+                    Button::new(uid.clone())
+                        .ghost()
+                        .small()
+                        .w_full()
+                        .label(format!("{}  ({})", album.name, album.count))
+                        .selected(self.open_album.as_ref() == Some(&uid))
+                        .on_click(cx.listener(move |this, _, window, cx| this.open_album(Some(uid.clone()), window, cx)))
+                })),
             )
             .child(
                 v_flex().id("years").flex_1().min_h_0().overflow_y_scroll().children(
@@ -422,7 +495,10 @@ impl Gallery {
             .relative()
             .flex_1()
             .min_h_0()
-            .when(self.shown.is_empty(), |grid| grid.p_6().child("No photos match."))
+            .when(self.shown.is_empty(), |grid| {
+                let loading = self.open_album.as_ref().is_some_and(|uid| !self.album_photos.contains_key(uid));
+                grid.p_6().child(if loading { "Loading album..." } else { "No photos match." })
+            })
             .child(
                 v_virtual_list(cx.entity(), "grid", self.row_sizes.clone(), |this, range, _, cx| {
                     this.load_thumbs(range.clone());
@@ -517,6 +593,47 @@ impl Gallery {
                             .on_click(cx.listener(|this, _, _, cx| this.set_dates("shift", cx))),
                     ),
             )
+            .child(self.render_album_bar(cx))
+    }
+
+    fn render_album_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let gallery = cx.weak_entity();
+        let albums = self.albums.clone();
+        h_flex()
+            .gap_2()
+            .child(div().w(px(280.)).child(Input::new(&self.album_name).small()))
+            .child(
+                Button::new("create-album")
+                    .small()
+                    .label("Create album from selection")
+                    .disabled(self.helper.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| this.create_album(window, cx))),
+            )
+            .child(
+                Button::new("add-to-album")
+                    .small()
+                    .label("Add to album")
+                    .disabled(self.helper.is_none() || albums.is_empty())
+                    .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                        albums.iter().fold(menu.scrollable(true).max_h(px(400.)), |menu, album| {
+                            let (gallery, uid) = (gallery.clone(), album.uid.clone());
+                            menu.item(PopupMenuItem::new(album.name.clone()).on_click(move |_, _, cx| {
+                                let request = json!({ "cmd": "addToAlbum", "uid": uid });
+                                let _ = gallery.update(cx, |this, cx| this.change_album(request, cx));
+                            }))
+                        })
+                    }),
+            )
+            .children(self.open_album.clone().map(|uid| {
+                Button::new("remove-from-album")
+                    .small()
+                    .label("Remove from this album")
+                    .tooltip("The photos stay in your timeline.")
+                    .disabled(self.helper.is_none())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.change_album(json!({ "cmd": "removeFromAlbum", "uid": uid }), cx);
+                    }))
+            }))
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {

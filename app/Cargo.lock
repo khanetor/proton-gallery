@@ -3999,16 +3999,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proton-gallery"
-version = "0.1.0"
-dependencies = [
- "futures",
- "gpui-kit",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5627,6 +5617,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+]
+
+[[package]]
+name = "proton-gallery"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "gpui-kit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

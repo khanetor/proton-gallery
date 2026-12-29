@@ -1,6 +1,7 @@
 //! Talks to the helper program, which does everything that involves Proton.
 
 use std::{
+    collections::HashSet,
     io::{self, BufRead, BufReader, Write},
     path::Path,
     process::{ChildStdin, Command, Stdio},
@@ -24,12 +25,21 @@ pub struct Photo {
     pub undated: bool,
 }
 
+#[derive(Clone, Deserialize)]
+pub struct Album {
+    pub uid: SharedString,
+    pub name: SharedString,
+    pub count: usize,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 pub enum Event {
     SignedOut,
     SignInUrl { url: String },
     Library { photos: Vec<Photo> },
+    Albums { albums: Vec<Album> },
+    Album { uid: SharedString, photos: HashSet<SharedString> },
     Thumb { uid: SharedString, path: Option<Arc<Path>> },
     Preview { uid: SharedString, path: Option<Arc<Path>> },
     Status { text: SharedString },

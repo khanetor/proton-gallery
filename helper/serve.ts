@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { ThumbnailType } from '@protontech/drive-sdk';
+import { type NodeResult, ThumbnailType } from '@protontech/drive-sdk';
 
 import { type Client, DATA_DIR } from './client';
 import { compareDates, localDay, localTime, planDates } from './dates';
@@ -13,7 +13,11 @@ type Request =
     | { cmd: 'login' | 'undo' }
     | { cmd: 'thumbs'; uids: string[] }
     | { cmd: 'preview'; uid: string }
-    | { cmd: 'setDates'; uids: string[]; date: string; mode: 'day' | 'shift' };
+    | { cmd: 'setDates'; uids: string[]; date: string; mode: 'day' | 'shift' }
+    | { cmd: 'album'; uid: string }
+    | { cmd: 'addToAlbum'; uid: string; uids: string[] }
+    | { cmd: 'createAlbum'; name: string; uids: string[] }
+    | { cmd: 'removeFromAlbum'; uid: string; uids: string[] };
 
 const THUMBS = join(DATA_DIR, 'thumbs');
 const PREVIEWS = join(DATA_DIR, 'previews');
@@ -22,6 +26,7 @@ const MAX_ORIGINAL = 60 * 1024 * 1024;
 
 const send = (event: string, data: object = {}) => process.stdout.write(`${JSON.stringify({ event, ...data })}\n`);
 const status = (text: string) => send('status', { text });
+const count = (number: number, noun: string) => `${number} ${noun}${number === 1 ? '' : 's'}`;
 const failed = (error: unknown) => send('error', { text: error instanceof Error ? error.message : String(error) });
 
 export async function serve(client: Client) {
@@ -29,14 +34,15 @@ export async function serve(client: Client) {
     mkdirSync(PREVIEWS, { recursive: true, mode: 0o700 });
     let library: Photo[] = [];
     // Date changes and refreshes both rewrite the library, so they run one after the other.
-    let turn: Promise<unknown> = Promise.resolve();
-    const inTurn = (work: () => Promise<void>) => (turn = turn.then(work).catch(failed));
+    const inTurn = queue();
+    const albumTurn = queue();
 
     const refresh = async () => {
         library = await readLibrary();
         if (library.length) {
             sendLibrary(library);
         }
+        void albumTurn(() => sendAlbums(client));
         status('Checking Proton for changes...');
         library = await refreshLibrary(client, (done, total) => status(`Reading new photos: ${done} of ${total}`));
         sendLibrary(library);
@@ -75,17 +81,35 @@ export async function serve(client: Client) {
                     const total = changes.length;
                     try {
                         await changeDates(client, library, changes, (done) => status(`Changing dates: ${done} of ${total}`));
-                        status(`Changed ${total} ${total === 1 ? 'date' : 'dates'}`);
+                        status(`Changed ${count(total, 'date')}`);
                     } finally {
                         sendLibrary(library);
                     }
                 });
                 break;
+            case 'album':
+                void sendAlbum(client, request.uid).catch(failed);
+                break;
+            case 'addToAlbum':
+                void albumTurn(() => addToAlbum(client, request.uid, request.uids));
+                break;
+            case 'createAlbum':
+                void albumTurn(async () => {
+                    const album = await client.photos.createAlbum(request.name);
+                    await addToAlbum(client, album.uid, request.uids);
+                });
+                break;
+            case 'removeFromAlbum':
+                void albumTurn(async () => {
+                    const removed = client.photos.removePhotosFromAlbum(request.uid, request.uids);
+                    await changeAlbum(client, request.uid, 'Removed', removed, request.uids.length);
+                });
+                break;
             case 'undo':
                 void inTurn(async () => {
                     try {
-                        const count = await undoDates(client, library, (done) => status(`Restoring dates: ${done}`));
-                        status(count ? `Restored ${count} dates` : 'Nothing to undo');
+                        const restored = await undoDates(client, library, (done) => status(`Restoring dates: ${done}`));
+                        status(restored ? `Restored ${count(restored, 'date')}` : 'Nothing to undo');
                     } finally {
                         sendLibrary(library);
                     }
@@ -93,6 +117,68 @@ export async function serve(client: Client) {
                 break;
         }
     }
+}
+
+/** Runs work one after the other. A failure is reported and does not stop what comes next. */
+function queue() {
+    let last: Promise<unknown> = Promise.resolve();
+    return (work: () => Promise<void>) => (last = last.then(work).catch(failed));
+}
+
+async function sendAlbums({ photos }: Client) {
+    const albums = [];
+    for await (const { uid, name, album } of photos.iterateAlbums()) {
+        albums.push({ uid, name: name.ok ? name.value : '(unreadable name)', count: album?.photoCount ?? 0 });
+    }
+    albums.sort((a, b) => a.name.localeCompare(b.name));
+    send('albums', { albums });
+}
+
+async function albumPhotos({ photos }: Client, album: string): Promise<string[]> {
+    const uids = [];
+    for await (const { nodeUid } of photos.iterateAlbum(album)) {
+        uids.push(nodeUid);
+    }
+    return uids;
+}
+
+async function sendAlbum(client: Client, uid: string) {
+    send('album', { uid, photos: await albumPhotos(client, uid) });
+}
+
+async function addToAlbum(client: Client, album: string, uids: string[]) {
+    const present = new Set(await albumPhotos(client, album));
+    const missing = uids.filter((uid) => !present.has(uid));
+    await changeAlbum(client, album, 'Added', client.photos.addPhotosToAlbum(album, missing), missing.length);
+}
+
+/** Follows a change to an album, then shows the album as Proton has it, also when only part of it worked. */
+async function changeAlbum(
+    client: Client,
+    album: string,
+    verb: 'Added' | 'Removed',
+    results: AsyncIterable<NodeResult>,
+    total: number,
+) {
+    let done = 0;
+    let reason: unknown;
+    try {
+        for await (const result of results) {
+            if (result.ok) {
+                status(`${verb} ${++done} of ${count(total, 'photo')}`);
+            } else {
+                reason = result.error;
+            }
+        }
+    } catch (error) {
+        reason = error;
+    }
+    await sendAlbums(client);
+    await sendAlbum(client, album);
+    if (reason) {
+        throw new Error(`${verb} ${done} of ${count(total, 'photo')}. ${reason instanceof Error ? reason.message : reason}`);
+    }
+    status(total ? `${verb} ${count(total, 'photo')}` : 'Already in that album');
 }
 
 function sendLibrary(library: Photo[]) {
