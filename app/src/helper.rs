@@ -4,8 +4,8 @@ use std::{
     collections::HashSet,
     io::{self, BufRead, BufReader, Write},
     path::Path,
-    process::{ChildStdin, Command, Stdio},
-    sync::Arc,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
     thread,
 };
 
@@ -30,6 +30,7 @@ pub struct Album {
     pub uid: SharedString,
     pub name: SharedString,
     pub count: usize,
+    pub cover: Option<SharedString>,
 }
 
 #[derive(Deserialize)]
@@ -42,12 +43,17 @@ pub enum Event {
     Album { uid: SharedString, photos: HashSet<SharedString> },
     Thumb { uid: SharedString, path: Option<Arc<Path>> },
     Preview { uid: SharedString, path: Option<Arc<Path>> },
+    /// The new dates make sense, and changing them begins.
+    DatesAccepted,
     Status { text: SharedString },
+    Done { text: SharedString, undo: bool },
     Error { text: SharedString },
 }
 
-/// The helper quits by itself once this is dropped, because that closes its stdin.
-pub struct Helper(ChildStdin);
+pub struct Helper {
+    stdin: ChildStdin,
+    process: Arc<Mutex<Child>>,
+}
 
 impl Helper {
     pub fn start() -> io::Result<(Self, UnboundedReceiver<Event>)> {
@@ -65,6 +71,8 @@ impl Helper {
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
 
+        let process = Arc::new(Mutex::new(child));
+        let running = process.clone();
         let (events, receiver) = unbounded();
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -75,12 +83,17 @@ impl Helper {
                     break;
                 }
             }
-            let _ = child.wait();
+            let _ = running.lock().unwrap().wait();
         });
-        Ok((Self(stdin), receiver))
+        Ok((Self { stdin, process }, receiver))
     }
 
     pub fn send(&mut self, request: Value) -> io::Result<()> {
-        writeln!(self.0, "{request}")
+        writeln!(self.stdin, "{request}")
+    }
+
+    /// The helper also stops when the app is gone, but not while macOS asks about the keychain.
+    pub fn stop(&self) {
+        let _ = self.process.lock().unwrap().kill();
     }
 }

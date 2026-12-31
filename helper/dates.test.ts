@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 
-import { compareDates, dateFromName, localDay, localTime, planDates } from './dates';
+import { compareDates, dateFromName, localDay, localTime, planDates, planDrop } from './dates';
 
 const timeline = new Date('2007-06-01T12:00:00Z');
 
@@ -38,4 +38,36 @@ test('plans new dates', () => {
         expect(() => plan(bad, 'shift')).toThrow();
     }
     expect(() => plan('2007-06-01 14:00', 'day')).toThrow();
+});
+
+test('plans dates for dropped photos', () => {
+    const at = (text: string) => Date.parse(`${text}Z`);
+    const library = [
+        { uid: 'c', ms: at('2024-05-03T18:00:00') },
+        { uid: 'b', ms: at('2024-05-01T09:00:00') },
+        { uid: 'x', ms: at('2012-06-10T12:00:00') },
+        { uid: 'y', ms: at('2012-06-10T11:59:50') },
+        { uid: 'z', ms: at('2005-01-01T00:00:00') },
+    ];
+    const plan = (uids: string[], grabbed: string, next: string, side: 'newer' | 'older') =>
+        planDrop(library, new Set(uids), grabbed, next, side).map(
+            ({ uid, to }) => `${uid} ${new Date(to).toISOString().slice(0, 19)}`,
+        );
+
+    // Next to a photo: up to a minute away, and never past the photo on the other side.
+    expect(plan(['b'], 'b', 'x', 'newer')).toEqual(['b 2012-06-10T12:01:00']);
+    expect(plan(['b'], 'b', 'x', 'older')).toEqual(['b 2012-06-10T11:59:55']);
+    expect(plan(['b'], 'b', 'z', 'older')).toEqual(['b 2004-12-31T23:59:00']);
+    // The grabbed photo lands there and the others keep their distance.
+    expect(plan(['b', 'c'], 'b', 'x', 'newer')).toEqual(['c 2012-06-12T21:01:00', 'b 2012-06-10T12:01:00']);
+    // From very different times: all together, in the same order.
+    expect(plan(['c', 'z'], 'z', 'x', 'newer')).toEqual(['c 2012-06-10T12:01:01', 'z 2012-06-10T12:01:00']);
+
+    expect(() => plan(['b'], 'b', 'b', 'newer')).toThrow();
+    expect(() => plan(['b'], 'gone', 'x', 'newer')).toThrow();
+
+    const now = Date.now();
+    const recent = [{ uid: 'new', ms: now - 1000 }, { uid: 'late', ms: now - 5000 }, { uid: 'old', ms: now - 90_000_000 }];
+    expect(planDrop(recent, new Set(['old']), 'old', 'new', 'newer')[0]!.to).toBeLessThanOrEqual(Date.now());
+    expect(() => planDrop(recent, new Set(['old', 'late']), 'old', 'new', 'newer')).toThrow('future');
 });

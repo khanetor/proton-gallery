@@ -1,11 +1,11 @@
 import { existsSync, mkdirSync } from 'node:fs';
-import { rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { type NodeResult, ThumbnailType } from '@protontech/drive-sdk';
 
 import { type Client, DATA_DIR } from './client';
-import { compareDates, localDay, localTime, planDates } from './dates';
+import { compareDates, type DateChange, localDay, localTime, planDates, planDrop } from './dates';
 import { changeDates, type Photo, readLibrary, refreshLibrary, undoDates } from './library';
 
 /** One JSON object per line on stdin. The app closes stdin when it quits. */
@@ -14,11 +14,13 @@ type Request =
     | { cmd: 'thumbs'; uids: string[] }
     | { cmd: 'preview'; uid: string }
     | { cmd: 'setDates'; uids: string[]; date: string; mode: 'day' | 'shift' }
+    | { cmd: 'moveDates'; uids: string[]; grabbed: string; next: string; side: 'newer' | 'older' }
     | { cmd: 'album'; uid: string }
     | { cmd: 'addToAlbum'; uid: string; uids: string[] }
     | { cmd: 'createAlbum'; name: string; uids: string[] }
     | { cmd: 'removeFromAlbum'; uid: string; uids: string[] };
 
+const ALBUMS_FILE = join(DATA_DIR, 'albums.json');
 const THUMBS = join(DATA_DIR, 'thumbs');
 const PREVIEWS = join(DATA_DIR, 'previews');
 const BATCH = 30;
@@ -27,33 +29,51 @@ const MAX_ORIGINAL = 60 * 1024 * 1024;
 const send = (event: string, data: object = {}) => process.stdout.write(`${JSON.stringify({ event, ...data })}\n`);
 const status = (text: string) => send('status', { text });
 const count = (number: number, noun: string) => `${number} ${noun}${number === 1 ? '' : 's'}`;
+/** Reports finished work. `undo` offers to bring the old dates back. */
+const done = (text: string, undo = false) => {
+    status('');
+    send('done', { text, undo });
+};
 const failed = (error: unknown) => send('error', { text: error instanceof Error ? error.message : String(error) });
 
 export async function serve(client: Client) {
     mkdirSync(THUMBS, { recursive: true, mode: 0o700 });
     mkdirSync(PREVIEWS, { recursive: true, mode: 0o700 });
-    let library: Photo[] = [];
-    // Date changes and refreshes both rewrite the library, so they run one after the other.
-    const inTurn = queue();
+    const library = await readLibrary();
+    const dateTurn = queue();
     const albumTurn = queue();
 
     const refresh = async () => {
-        library = await readLibrary();
         if (library.length) {
             sendLibrary(library);
+            // The albums from last time, until Proton answers.
+            const albums = await readFile(ALBUMS_FILE, 'utf8').catch(() => undefined);
+            if (albums) {
+                send('albums', { albums: JSON.parse(albums) });
+            }
         }
         void albumTurn(() => sendAlbums(client));
         status('Checking Proton for changes...');
-        library = await refreshLibrary(client, (done, total) => status(`Reading new photos: ${done} of ${total}`));
+        await refreshLibrary(client, library, (done, total) => status(`Reading new photos: ${done} of ${total}`));
         sendLibrary(library);
         status('');
     };
 
     if (client.auth.isLoggedIn()) {
-        void inTurn(refresh);
+        void refresh().catch(failed);
     } else {
         send('signedOut');
     }
+
+    const change = async (changes: DateChange[], summary: string) => {
+        const total = changes.length;
+        try {
+            await changeDates(client, library, changes, (number) => status(`Changing dates: ${number} of ${total}`));
+            done(total ? summary : 'Already on that date', total > 0);
+        } finally {
+            sendLibrary(library);
+        }
+    };
 
     const thumbs = thumbnailLoader(client);
     for await (const line of console) {
@@ -63,10 +83,10 @@ export async function serve(client: Client) {
         const request = JSON.parse(line) as Request;
         switch (request.cmd) {
             case 'login':
-                void inTurn(async () => {
-                    await client.auth.authViaWeb((url) => void send('signInUrl', { url }));
-                    await refresh();
-                });
+                void client.auth
+                    .authViaWeb((url) => void send('signInUrl', { url }))
+                    .then(refresh)
+                    .catch(failed);
                 break;
             case 'thumbs':
                 thumbs(request.uids);
@@ -75,16 +95,20 @@ export async function serve(client: Client) {
                 void loadPreview(client, request.uid, library.find((photo) => photo.uid === request.uid)).catch(failed);
                 break;
             case 'setDates':
-                void inTurn(async () => {
+                void dateTurn(async () => {
                     const chosen = new Set(request.uids);
                     const changes = planDates(library.filter((photo) => chosen.has(photo.uid)), request.date, request.mode);
-                    const total = changes.length;
-                    try {
-                        await changeDates(client, library, changes, (done) => status(`Changing dates: ${done} of ${total}`));
-                        status(`Changed ${count(total, 'date')}`);
-                    } finally {
-                        sendLibrary(library);
-                    }
+                    send('datesAccepted');
+                    await change(changes, `Changed ${count(changes.length, 'date')}`);
+                });
+                break;
+            case 'moveDates':
+                void dateTurn(async () => {
+                    const { uids, grabbed, next, side } = request;
+                    const changes = planDrop(library, new Set(uids), grabbed, next, side);
+                    const day = new Date(changes.find(({ uid }) => uid === grabbed)?.to ?? 0);
+                    const date = day.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+                    await change(changes, `Moved ${count(changes.length, 'photo')} to ${date}`);
                 });
                 break;
             case 'album':
@@ -106,10 +130,10 @@ export async function serve(client: Client) {
                 });
                 break;
             case 'undo':
-                void inTurn(async () => {
+                void dateTurn(async () => {
                     try {
-                        const restored = await undoDates(client, library, (done) => status(`Restoring dates: ${done}`));
-                        status(restored ? `Restored ${count(restored, 'date')}` : 'Nothing to undo');
+                        const restored = await undoDates(client, library, (number) => status(`Restoring dates: ${number}`));
+                        done(restored ? `Restored ${count(restored, 'date')}` : 'Nothing to undo');
                     } finally {
                         sendLibrary(library);
                     }
@@ -128,10 +152,16 @@ function queue() {
 async function sendAlbums({ photos }: Client) {
     const albums = [];
     for await (const { uid, name, album } of photos.iterateAlbums()) {
-        albums.push({ uid, name: name.ok ? name.value : '(unreadable name)', count: album?.photoCount ?? 0 });
+        albums.push({
+            uid,
+            name: name.ok ? name.value : '(unreadable name)',
+            count: album?.photoCount ?? 0,
+            cover: album?.coverPhotoNodeUid,
+        });
     }
     albums.sort((a, b) => a.name.localeCompare(b.name));
     send('albums', { albums });
+    await writeFile(ALBUMS_FILE, JSON.stringify(albums), { mode: 0o600 });
 }
 
 async function albumPhotos({ photos }: Client, album: string): Promise<string[]> {
@@ -160,12 +190,12 @@ async function changeAlbum(
     results: AsyncIterable<NodeResult>,
     total: number,
 ) {
-    let done = 0;
+    let changed = 0;
     let reason: unknown;
     try {
         for await (const result of results) {
             if (result.ok) {
-                status(`${verb} ${++done} of ${count(total, 'photo')}`);
+                status(`${verb} ${++changed} of ${count(total, 'photo')}`);
             } else {
                 reason = result.error;
             }
@@ -176,9 +206,9 @@ async function changeAlbum(
     await sendAlbums(client);
     await sendAlbum(client, album);
     if (reason) {
-        throw new Error(`${verb} ${done} of ${count(total, 'photo')}. ${reason instanceof Error ? reason.message : reason}`);
+        throw new Error(`${verb} ${changed} of ${count(total, 'photo')}. ${reason instanceof Error ? reason.message : reason}`);
     }
-    status(total ? `${verb} ${count(total, 'photo')}` : 'Already in that album');
+    done(total ? `${verb} ${count(total, 'photo')}` : 'Already in that album');
 }
 
 function sendLibrary(library: Photo[]) {
@@ -198,6 +228,7 @@ function sendLibrary(library: Photo[]) {
 function thumbnailLoader({ photos }: Client) {
     let wanted: string[] = [];
     let running = 0;
+    let settled: Timer | undefined;
     const busy = new Set<string>();
 
     const work = async () => {
@@ -230,9 +261,13 @@ function thumbnailLoader({ photos }: Client) {
         const stored = (uid: string) => existsSync(join(THUMBS, uid));
         uids.filter(stored).forEach((uid) => send('thumb', { uid, path: join(THUMBS, uid) }));
         wanted = uids.filter((uid) => !stored(uid));
-        for (let started = running; started < 2; started++) {
-            void work();
-        }
+        // Photos that only fly past are not worth fetching.
+        clearTimeout(settled);
+        settled = setTimeout(() => {
+            for (let started = running; started < 2; started++) {
+                void work();
+            }
+        }, 80);
     };
 }
 

@@ -8,7 +8,7 @@ import {
 
 import { connect, DATA_DIR } from './client';
 import { compareDates, dateFromName } from './dates';
-import { type Photo, refreshLibrary } from './library';
+import { type Photo, readLibrary, refreshLibrary } from './library';
 import { serve } from './serve';
 
 const USAGE = `Usage: bun run helper <command>
@@ -66,7 +66,8 @@ async function logout() {
 
 async function scan() {
     const samples = Number(args[0] ?? 20);
-    const library = await refreshLibrary(client, (done, total) => console.log(`  ${done} of ${total}`));
+    const library = await readLibrary();
+    await refreshLibrary(client, library, (done, total) => console.log(`  ${done} of ${total}`));
     const undated = library.filter((photo) => !photo.camera && photo.type.startsWith('image/'));
     for (const photo of undated.slice(0, samples)) {
         photo.camera = await readExifDate(photo.uid, photo.type);

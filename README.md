@@ -17,6 +17,9 @@ open "dist/Proton gallery.app"
 
 This needs rustup and Bun, not Xcode.
 
+After a rebuild, macOS may ask whether `gallery-helper` can use your keychain, where your Proton session is. Choose
+**Always Allow**.
+
 ## Saved on this computer
 
 `~/Library/Application Support/com.khanetor.proton-gallery` holds the photo list, thumbnails and previews, **not encrypted**, and

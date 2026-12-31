@@ -25,23 +25,42 @@ export async function readLibrary(): Promise<Photo[]> {
     return JSON.parse(await readFile(LIBRARY_FILE, 'utf8').catch(() => '[]')) as Photo[];
 }
 
-async function saveLibrary(library: Photo[]) {
-    await writeFile(`${LIBRARY_FILE}.part`, JSON.stringify(library), { mode: 0o600 });
-    await rename(`${LIBRARY_FILE}.part`, LIBRARY_FILE);
+let saved: Promise<unknown> = Promise.resolve();
+
+/** A refresh and a date change can both save at the same time, so writes take turns. */
+function saveLibrary(library: Photo[]): Promise<void> {
+    const write = async () => {
+        await writeFile(`${LIBRARY_FILE}.part`, JSON.stringify(library), { mode: 0o600 });
+        await rename(`${LIBRARY_FILE}.part`, LIBRARY_FILE);
+    };
+    const done = saved.then(write);
+    saved = done.catch(() => {});
+    return done;
 }
 
-/** Brings the list up to date. Only details of new photos are fetched, about 30 a second. */
+/** Photos whose date changed since the refresh began. The timeline it reads may still have their old date. */
+const changedNow = new Set<string>();
+
+/**
+ * Brings the list up to date in place, so that dates can be changed meanwhile.
+ * Only details of new photos are fetched, about 30 a second.
+ */
 export async function refreshLibrary(
     { photos }: Client,
+    library: Photo[],
     onProgress: (done: number, total: number) => void,
-): Promise<Photo[]> {
-    const known = new Map((await readLibrary()).map((photo) => [photo.uid, photo]));
-    const library: Photo[] = [];
+): Promise<void> {
+    changedNow.clear();
+    const known = new Map(library.map((photo) => [photo.uid, photo]));
+    const fresh: Photo[] = [];
     const added = new Map<string, number>();
     for await (const { nodeUid: uid, captureTime } of photos.iterateTimeline()) {
         const photo = known.get(uid);
         if (photo) {
-            library.push({ ...photo, ms: captureTime.getTime() });
+            if (!changedNow.has(uid)) {
+                photo.ms = captureTime.getTime();
+            }
+            fresh.push(photo);
         } else {
             added.set(uid, captureTime.getTime());
         }
@@ -52,7 +71,7 @@ export async function refreshLibrary(
         if (!('uid' in node)) {
             continue;
         }
-        library.push({
+        fresh.push({
             uid: node.uid,
             ms: added.get(node.uid)!,
             uploaded: node.creationTime.getTime(),
@@ -62,12 +81,15 @@ export async function refreshLibrary(
         });
         if (++done % 500 === 0) {
             onProgress(done, added.size);
-            await saveLibrary(library);
+            await saveLibrary(fresh);
         }
+    }
+    library.length = 0;
+    for (const photo of fresh) {
+        library.push(photo);
     }
     library.sort((a, b) => b.ms - a.ms);
     await saveLibrary(library);
-    return library;
 }
 
 /** Changes dates on Proton, a few at a time. Old dates are logged first so that `undoDates` can bring them back. */
@@ -95,6 +117,7 @@ async function applyDates(client: Client, library: Photo[], changes: DateChange[
     const worker = async () => {
         for (let change = queue.shift(); change; change = queue.shift()) {
             await client.setTimelineDate(change.uid, new Date(change.to));
+            changedNow.add(change.uid);
             const photo = byUid.get(change.uid);
             if (photo) {
                 photo.ms = change.to;

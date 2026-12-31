@@ -68,8 +68,55 @@ export function planDates(photos: { uid: string; ms: number }[], typed: string, 
         from: ms,
         to: mode === 'day' ? onTypedDay(ms) : ms + target - earliest,
     }));
+    return checked(changes);
+}
+
+function checked(changes: DateChange[]): DateChange[] {
     if (changes.some((change) => change.to > Date.now())) {
         throw new Error('That would put photos in the future');
     }
     return changes.filter((change) => change.to !== change.from);
+}
+
+const MINUTE_MS = 60 * 1000;
+const MONTH_MS = 31 * 24 * 60 * MINUTE_MS;
+
+/**
+ * Works out new dates for photos dropped right before or after the photo `next`.
+ *
+ * The grabbed photo gets a time up to a minute from `next`, and the others keep their distance from it.
+ * Photos from more than a month apart have no distance worth keeping, so they land together, a second apart.
+ *
+ * `library` is sorted newest first.
+ */
+export function planDrop(
+    library: { uid: string; ms: number }[],
+    uids: Set<string>,
+    grabbed: string,
+    next: string,
+    side: 'newer' | 'older',
+): DateChange[] {
+    const moved = library.filter((photo) => uids.has(photo.uid));
+    const others = library.filter((photo) => !uids.has(photo.uid));
+    const held = moved.findIndex((photo) => photo.uid === grabbed);
+    const at = others.findIndex((photo) => photo.uid === next);
+    if (held < 0 || at < 0) {
+        throw new Error('Those photos are no longer there');
+    }
+
+    const near = others[at]!.ms;
+    const beyond = others[side === 'newer' ? at - 1 : at + 1]?.ms;
+    const room = beyond === undefined ? MINUTE_MS : Math.abs(beyond - near) / 2;
+    // Proton keeps whole seconds.
+    const step = Math.floor(Math.min(MINUTE_MS, room) / 1000) * 1000;
+    const spot = side === 'newer' ? Math.min(near + step, Math.max(near, Date.now())) : near - step;
+
+    const together = moved[0]!.ms - moved.at(-1)!.ms <= MONTH_MS;
+    return checked(
+        moved.map(({ uid, ms }, i) => ({
+            uid,
+            from: ms,
+            to: together ? ms + spot - moved[held]!.ms : spot + (held - i) * 1000,
+        })),
+    );
 }
